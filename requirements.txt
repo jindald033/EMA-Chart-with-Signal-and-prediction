@@ -1,0 +1,8 @@
+streamlit>=1.36
+streamlit-autorefresh
+yfinance
+plotly
+pandas
+numpy
+scikit-learn
+tensorflow-cpu
