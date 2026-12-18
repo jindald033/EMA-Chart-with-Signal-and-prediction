@@ -1,5 +1,5 @@
 # Run locally:  streamlit run live_ema_chart.py
-import io, wave, time, threading, importlib.util
+import io, wave, threading, importlib.util
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -14,14 +14,16 @@ st.set_page_config(page_title="Live EMA Crossover + Forecast", layout="wide")
 
 HAS_TF = importlib.util.find_spec("tensorflow") is not None
 LOOKBACK = 30
+UP, DOWN = "#26a69a", "#ef5350"          # TradingView candle colours
+C_FAST, C_SLOW = "#2962ff", "#e91e63"    # EMA colours (blue / pink-red)
 
 
 # ============================ helpers ============================
 def show_chart(fig):
     try:
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
     except TypeError:
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
 
 def show_df(d):
@@ -52,8 +54,8 @@ BEAR_SOUND = make_beep([880, 660, 440])
 
 # ============================ data ============================
 @st.cache_data(ttl=15, show_spinner=False)
-def load_data(tkr, start):
-    df = yf.download(tkr, start=str(start), interval="1d",
+def load_data(tkr, start, interval):
+    df = yf.download(tkr, start=str(start), interval=interval,
                      auto_adjust=False, progress=False)
     if df is None or df.empty:
         return pd.DataFrame()
@@ -214,7 +216,12 @@ def _worker(store, key, fn, close, horizon):
 st.sidebar.header("Settings")
 raw_ticker = st.sidebar.text_input("Ticker (Yahoo Finance symbol)", value="M&M.NS")
 auto_ns = st.sidebar.checkbox("Auto-add .NS for Indian stocks", value=True)
+tf_choice = st.sidebar.radio("Candle timeframe", ["Daily", "Weekly"], horizontal=True)
+interval = "1d" if tf_choice == "Daily" else "1wk"
+tf_label = "1D" if tf_choice == "Daily" else "1W"
 start_date = st.sidebar.date_input("Start date", value=pd.Timestamp("2021-01-01"))
+bars_to_show = int(st.sidebar.slider("Candles shown", 30, 600,
+                                     150 if tf_choice == "Daily" else 150, step=10))
 fast = int(st.sidebar.number_input("Fast EMA", 2, 100, 7))
 slow = int(st.sidebar.number_input("Slow EMA", 3, 300, 21))
 refresh_s = int(st.sidebar.number_input("Page refresh (seconds)", 1, 300, 1))
@@ -223,12 +230,13 @@ if st.sidebar.button("Test sounds"):
     st.sidebar.audio(BULL_SOUND, format="audio/wav", autoplay=True)
 st.sidebar.caption("Click once anywhere on the page so the browser allows audio.")
 
-st.sidebar.subheader("7-day forecast")
+st.sidebar.subheader("7-day forecast (Daily only)")
 model_options = ["Gradient Boosting (fast)"] + (["LSTM (slower)"] if HAS_TF else [])
 model_name = st.sidebar.selectbox("Model", model_options)
 if not HAS_TF:
     st.sidebar.caption("LSTM hidden: add tensorflow-cpu to requirements.txt to enable it.")
-train_clicked = st.sidebar.button("Train / refresh forecast")
+train_clicked = st.sidebar.button("Train / refresh forecast",
+                                  disabled=(tf_choice != "Daily"))
 
 st_autorefresh(interval=refresh_s * 1000, key="auto_refresh")
 
@@ -244,7 +252,7 @@ if fast >= slow:
     st.stop()
 
 try:
-    df = load_data(ticker, start_date).copy()
+    df = load_data(ticker, start_date, interval).copy()
 except Exception as e:
     st.error(f"Data download failed: {e}")
     st.stop()
@@ -261,7 +269,7 @@ cross = pos.ne(pos.shift()) & pos.shift().notna()
 bull, bear = df[cross & (pos > 0)], df[cross & (pos < 0)]
 
 # ============================ alerts ============================
-alert_id = f"last_alert_{ticker}_{fast}_{slow}"
+alert_id = f"last_alert_{ticker}_{interval}_{fast}_{slow}"
 if cross.any():
     last_date = df.index[cross][-1]
     last_dir = "Bullish" if pos[cross].iloc[-1] > 0 else "Bearish"
@@ -270,7 +278,7 @@ if cross.any():
         st.session_state[alert_id] = key_now
     elif key_now != st.session_state[alert_id]:
         st.session_state[alert_id] = key_now
-        msg = f"{ticker}: {last_dir} crossover on {last_date:%d-%b-%Y}"
+        msg = f"{ticker} ({tf_label}): {last_dir} crossover on {last_date:%d-%b-%Y}"
         st.toast(("🟢 " if last_dir == "Bullish" else "🔴 ") + msg)
         if sound_on:
             st.audio(BULL_SOUND if last_dir == "Bullish" else BEAR_SOUND,
@@ -279,7 +287,7 @@ if cross.any():
 # ============================ forecast job ============================
 store = job_store()
 job_key = (ticker, str(start_date), model_name)
-if train_clicked:
+if train_clicked and tf_choice == "Daily":
     cur = store.get(job_key)
     if not cur or cur["status"] != "running":
         fn = forecast_lstm if model_name.startswith("LSTM") else forecast_gbr
@@ -287,59 +295,140 @@ if train_clicked:
         threading.Thread(target=_worker,
                          args=(store, job_key, fn, df["Close"].copy(), 7),
                          daemon=True).start()
-job = store.get(job_key)
+job = store.get(job_key) if tf_choice == "Daily" else None
 fc, fc_metrics = (job["result"] if job and job["status"] == "done" else (None, None))
 
-# ============================ chart ============================
+# ============================ TradingView-style chart ============================
+last = df.iloc[-1]
+prev_close = df["Close"].iloc[-2] if len(df) > 1 else last["Close"]
+chg = last["Close"] - prev_close
+chg_pct = chg / prev_close * 100
+cndl_col = UP if chg >= 0 else DOWN
+
 fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
-                    row_heights=[0.75, 0.25], vertical_spacing=0.03)
-fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"],
-              low=df["Low"], close=df["Close"], name=ticker,
-              increasing_line_color="#26a69a", decreasing_line_color="#ef5350"), row=1, col=1)
-fig.add_trace(go.Scatter(x=df.index, y=df["EMA_F"], name=f"EMA {fast}",
-              line=dict(color="royalblue", width=1.5)), row=1, col=1)
-fig.add_trace(go.Scatter(x=df.index, y=df["EMA_S"], name=f"EMA {slow}",
-              line=dict(color="crimson", width=1.5)), row=1, col=1)
-fig.add_trace(go.Scatter(x=bull.index, y=bull["EMA_F"], mode="markers", name="Bullish cross",
-              marker=dict(symbol="triangle-up", size=11, color="green")), row=1, col=1)
-fig.add_trace(go.Scatter(x=bear.index, y=bear["EMA_F"], mode="markers", name="Bearish cross",
-              marker=dict(symbol="triangle-down", size=11, color="red")), row=1, col=1)
+                    row_heights=[0.80, 0.20], vertical_spacing=0.02)
+
+fig.add_trace(go.Candlestick(
+    x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+    name=ticker, showlegend=False,
+    increasing=dict(line=dict(color=UP, width=1), fillcolor=UP),
+    decreasing=dict(line=dict(color=DOWN, width=1), fillcolor=DOWN)), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["EMA_F"], name=f"EMA {fast}", showlegend=False,
+              line=dict(color=C_FAST, width=2), hovertemplate="%{y:,.2f}"), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["EMA_S"], name=f"EMA {slow}", showlegend=False,
+              line=dict(color=C_SLOW, width=2), hovertemplate="%{y:,.2f}"), row=1, col=1)
+fig.add_trace(go.Scatter(x=bull.index, y=bull["Low"] * 0.985, mode="markers",
+              name="Bullish cross", showlegend=False,
+              marker=dict(symbol="triangle-up", size=11, color="#00c853",
+                          line=dict(color="white", width=1)),
+              hovertemplate="Bullish cross<extra></extra>"), row=1, col=1)
+fig.add_trace(go.Scatter(x=bear.index, y=bear["High"] * 1.015, mode="markers",
+              name="Bearish cross", showlegend=False,
+              marker=dict(symbol="triangle-down", size=11, color="#d50000",
+                          line=dict(color="white", width=1)),
+              hovertemplate="Bearish cross<extra></extra>"), row=1, col=1)
 
 if fc is not None:
     fig.add_trace(go.Scatter(x=fc.index, y=fc["Upper_95"], mode="lines",
                   line=dict(width=0), showlegend=False, hoverinfo="skip"), row=1, col=1)
     fig.add_trace(go.Scatter(x=fc.index, y=fc["Lower_95"], mode="lines",
-                  line=dict(width=0), fill="tonexty",
-                  fillcolor="rgba(255,165,0,0.2)", name="95% band"), row=1, col=1)
+                  line=dict(width=0), fill="tonexty", fillcolor="rgba(255,152,0,0.18)",
+                  showlegend=False, hoverinfo="skip"), row=1, col=1)
     fig.add_trace(go.Scatter(
         x=[df.index[-1]] + list(fc.index),
         y=[df["Close"].iloc[-1]] + list(fc["Pred_Close"]),
-        mode="lines+markers", name="7-day forecast",
-        line=dict(color="orange", dash="dash", width=2)), row=1, col=1)
+        mode="lines+markers", name="Forecast", showlegend=False,
+        line=dict(color="#ff9800", dash="dash", width=2),
+        hovertemplate="Forecast %{y:,.2f}<extra></extra>"), row=1, col=1)
 
-vol_colors = np.where(df["Close"] >= df["Open"], "#26a69a", "#ef5350")
+vol_colors = np.where(df["Close"] >= df["Open"], "rgba(38,166,154,0.55)", "rgba(239,83,80,0.55)")
 fig.add_trace(go.Bar(x=df.index, y=df["Volume"], marker_color=vol_colors,
-              name="Volume"), row=2, col=1)
+              name="Volume", showlegend=False, hovertemplate="Vol %{y:,.0f}<extra></extra>"),
+              row=2, col=1)
 
-holidays = pd.bdate_range(df.index.min(), df.index.max()).difference(df.index)
-fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]),
-                              dict(values=holidays.strftime("%Y-%m-%d").tolist())])
-fig.update_layout(title=f"{ticker} - Daily, EMA {fast}/{slow}",
-                  template="plotly_white", height=700,
-                  xaxis_rangeslider_visible=False,
-                  uirevision=f"{ticker}_{fast}_{slow}",
-                  legend=dict(orientation="h", y=1.04))
+# last-price dotted line + coloured price tags on the right axis
+fig.add_hline(y=last["Close"], line=dict(color=cndl_col, width=1, dash="dot"), row=1, col=1)
+for val, col in [(last["Close"], cndl_col), (last["EMA_F"], C_FAST), (last["EMA_S"], C_SLOW)]:
+    fig.add_annotation(xref="paper", yref="y", x=1.0, y=float(val), text=f"<b>{val:,.2f}</b>",
+                       showarrow=False, xanchor="left", font=dict(color="white", size=12),
+                       bgcolor=col, borderpad=3)
+
+# header text like TradingView
+hdr = (f"<b>{ticker}</b> · {tf_label} · NSE &nbsp; "
+       f"O <span style='color:{cndl_col}'>{last['Open']:,.2f}</span> "
+       f"H <span style='color:{cndl_col}'>{last['High']:,.2f}</span> "
+       f"L <span style='color:{cndl_col}'>{last['Low']:,.2f}</span> "
+       f"C <span style='color:{cndl_col}'>{last['Close']:,.2f}</span> "
+       f"<span style='color:{cndl_col}'>{chg:+,.2f} ({chg_pct:+.2f}%)</span><br>"
+       f"Vol <span style='color:{cndl_col}'>{last['Volume']/1e6:.2f} M</span><br>"
+       f"<span style='color:{C_FAST}'>EMA ({fast}, close) {last['EMA_F']:,.2f}</span><br>"
+       f"<span style='color:{C_SLOW}'>EMA ({slow}, close) {last['EMA_S']:,.2f}</span>")
+fig.add_annotation(xref="paper", yref="paper", x=0.005, y=0.995, text=hdr,
+                   showarrow=False, xanchor="left", yanchor="top", align="left",
+                   font=dict(size=12, color="#131722"), bgcolor="rgba(255,255,255,0.75)")
+
+# visible window (x and y ranges)
+view = df.iloc[-bars_to_show:]
+x0 = view.index[0]
+if fc is not None:
+    x1 = fc.index[-1] + pd.Timedelta(days=2)
+    hi = max(view["High"].max(), fc["Upper_95"].max())
+    lo = min(view["Low"].min(), fc["Lower_95"].min())
+else:
+    x1 = df.index[-1] + pd.Timedelta(days=5 if interval == "1d" else 28)
+    hi, lo = view["High"].max(), view["Low"].min()
+pad = (hi - lo) * 0.06
+fig.update_yaxes(range=[lo - pad, hi + pad], row=1, col=1)
+fig.update_yaxes(range=[0, float(view["Volume"].max()) * 1.15], row=2, col=1)
+
+# axes styling
+grid = dict(showgrid=True, gridcolor="#e9ecef", griddash="dot", gridwidth=1, zeroline=False)
+fig.update_xaxes(range=[x0, x1], showspikes=True, spikemode="across", spikesnap="cursor",
+                 spikedash="dot", spikecolor="#787b86", spikethickness=1,
+                 showline=True, linecolor="#d1d4dc", **grid)
+if interval == "1d":
+    holidays = pd.bdate_range(df.index.min(), df.index.max()).difference(df.index)
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]),
+                                  dict(values=holidays.strftime("%Y-%m-%d").tolist())])
+fig.update_yaxes(side="right", showspikes=True, spikemode="across", spikedash="dot",
+                 spikecolor="#787b86", spikethickness=1,
+                 showline=True, linecolor="#d1d4dc", **grid)
+fig.update_yaxes(tickformat=",.0f", row=1, col=1)
+fig.update_yaxes(tickformat=".2s", row=2, col=1)
+
+fig.update_layout(
+    template="plotly_white", height=760, hovermode="x",
+    xaxis_rangeslider_visible=False, dragmode="pan",
+    plot_bgcolor="white", paper_bgcolor="white",
+    margin=dict(l=10, r=95, t=10, b=10),
+    uirevision=f"{ticker}_{interval}_{fast}_{slow}_{bars_to_show}",
+    font=dict(family="Trebuchet MS, Arial, sans-serif", size=12, color="#131722"))
 
 # ============================ page ============================
-last = df.iloc[-1]
 state = "Bullish" if last["EMA_F"] > last["EMA_S"] else "Bearish"
+st.caption(f"Latest {tf_label} candle: {df.index[-1]:%a %d-%b-%Y}")
+
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Last close", f"{last['Close']:.2f}")
+c1.metric("Last close", f"{last['Close']:.2f}", f"{chg:+.2f} ({chg_pct:+.2f}%)")
 c2.metric(f"EMA {fast}", f"{last['EMA_F']:.2f}")
 c3.metric(f"EMA {slow}", f"{last['EMA_S']:.2f}")
 c4.metric("Trend", state)
 
+d1, d2, d3, d4, d5 = st.columns(5)
+d1.metric("Open", f"{last['Open']:.2f}")
+d2.metric("High", f"{last['High']:.2f}")
+d3.metric("Low", f"{last['Low']:.2f}")
+d4.metric("Prev close", f"{prev_close:.2f}")
+d5.metric("Volume", f"{last['Volume']/1e6:.2f} M")
+
+rng = last["High"] - last["Low"]
+if rng > 0:
+    st.progress(float(min(max((last["Close"] - last["Low"]) / rng, 0), 1)),
+                text=f"Position in candle range: Low {last['Low']:.2f} → High {last['High']:.2f}")
+
 show_chart(fig)
+st.caption("Scroll to zoom, drag to pan, double-click to reset. "
+           "▲ green = bullish EMA cross, ▼ red = bearish EMA cross.")
 
 st.subheader("Crossover dates")
 tbl = df.loc[cross, ["Close", "EMA_F", "EMA_S"]].copy()
@@ -348,7 +437,9 @@ tbl["Direction"] = np.where(pos[cross] > 0, "Bullish", "Bearish")
 show_df(tbl.sort_index(ascending=False).round(2))
 
 st.subheader("7-day closing price forecast")
-if job is None:
+if tf_choice != "Daily":
+    st.info("Forecast is available on the Daily timeframe only. Switch to Daily in the sidebar.")
+elif job is None:
     st.info("Pick a model in the sidebar and click 'Train / refresh forecast'.")
 elif job["status"] == "running":
     st.info(f"Training {model_name} for {ticker}... this page will update automatically.")
